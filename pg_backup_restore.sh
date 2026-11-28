@@ -186,6 +186,38 @@ validate_dump() {
   pg_restore --list "$1" >/dev/null || die "dump archive is not readable by pg_restore"
 }
 
+restore_psql() {
+  PGPASSWORD="$RESTORE_PASSWORD" psql \
+    --host="$RESTORE_HOST" \
+    --port="$RESTORE_PORT" \
+    --username="$RESTORE_USER" \
+    --dbname="$RESTORE_DATABASE" \
+    --no-password \
+    --no-psqlrc \
+    --quiet \
+    --set=ON_ERROR_STOP=1 \
+    "$@"
+}
+
+# Whether a backup with pg_dump options "$@" gets --statistics (planner statistics, so a restored
+# database has good plans before its first ANALYZE). Not when the options choose themselves, can't
+# be combined with it, or leave out the data of some tables: statistics contain column values
+# (most common values, histogram bounds), which would still be in the backup.
+dump_statistics_by_default() {
+  local opt
+  for opt in "$@"; do
+    case "$opt" in --statistics* | --no-statistics | -s | --schema-only | -a | --data-only) return 1 ;; esac
+  done
+  for opt in "$@"; do
+    if [[ "$opt" == --exclude-table-data* ]]; then
+      info "statistics are not dumped: with --exclude-table-data they would contain values of the excluded data (add --statistics to dump them anyway)"
+      return 1
+    fi
+  done
+}
+
+major_version() { grep -oE '[0-9]+' <<<"$1" | head -n 1; }
+
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
@@ -203,10 +235,15 @@ do_backup() {
   make_tmp_dir
   local_file="${TMP_DIR}/${file_name}"
 
-  local -a dump_opts=()
+  local -a dump_opts=() default_opts=()
   read -r -a dump_opts <<<"$PG_DUMP_EXTRA_OPTS"
+  # zstd: about as small as gzip, several times faster to compress and decompress.
+  # Archives of pg_dump 19 need pg_restore 17 or newer whatever the compression, zstd needs 16.
+  default_opts=(--compress=zstd)
+  if dump_statistics_by_default "${dump_opts[@]}"; then default_opts+=(--statistics); fi
 
-  info "dumping ${BACKUP_DATABASE} from ${BACKUP_HOST}:${BACKUP_PORT} (sslmode=${PGSSLMODE})"
+  info "dumping ${BACKUP_DATABASE} from ${BACKUP_HOST}:${BACKUP_PORT} (sslmode=${PGSSLMODE}, options: ${default_opts[*]}${dump_opts[*]:+ ${dump_opts[*]}})"
+  # The defaults come first, so that PG_DUMP_EXTRA_OPTS overrides them (the last --compress wins)
   PGPASSWORD="$BACKUP_PASSWORD" pg_dump \
     --host="$BACKUP_HOST" \
     --port="$BACKUP_PORT" \
@@ -215,6 +252,7 @@ do_backup() {
     --format=custom \
     --no-password \
     --file="$local_file" \
+    "${default_opts[@]}" \
     "${dump_opts[@]}"
 
   validate_dump "$local_file"
@@ -283,7 +321,14 @@ do_restore() {
     || die "restore overwrites ${RESTORE_DATABASE}@${RESTORE_HOST}; set RESTORE_CONFIRM=${RESTORE_DATABASE} to proceed"
 
   local s3_dir="${S3_BUCKET_PATH}/${RESTORE_SOURCE_DATABASE}" file_name="${1:-}" local_file listing
+  local server_version client_major server_major
   SUMMARY="of ${RESTORE_DATABASE}@${RESTORE_HOST}"
+
+  # Also checks the connection before a large backup is downloaded
+  server_version="$(restore_psql --tuples-only --no-align --command='SHOW server_version_num')" \
+    || die "cannot connect to ${RESTORE_DATABASE} on ${RESTORE_HOST}:${RESTORE_PORT}"
+  server_major=$((10#$server_version / 10000))
+  client_major="$(major_version "$(pg_restore --version)")"
 
   if [[ -z "$file_name" ]]; then
     listing="$(list_backups "$s3_dir")"
@@ -323,25 +368,28 @@ do_restore() {
   local -a extra_opts=()
   read -r -a extra_opts <<<"$PG_RESTORE_EXTRA_OPTS"
 
+  # Statistics in a dump (pg_dump --statistics) are loaded with functions whose input
+  # follows the client tools' version: pg_dump 19 writes extended statistics that only a 19
+  # server accepts, even for a dump of an older server. An older target gets the dump without
+  # statistics (the planner collects its own with ANALYZE/autovacuum), unless
+  # PG_RESTORE_EXTRA_OPTS asks for them explicitly.
+  if ((server_major < client_major)) && [[ " ${extra_opts[*]} " != *" --statistics"* ]]; then
+    restore_opts+=(--no-statistics)
+    # grep -c reads the whole listing: grep -q would stop early and fail pg_restore (pipefail)
+    if pg_restore --list "$local_file" | grep -c ' STATISTICS DATA ' >/dev/null; then
+      info "target server is PostgreSQL ${server_major}, older than the client tools (${client_major}): statistics in the dump are not restored, run ANALYZE after the restore"
+    fi
+  fi
+
   # pg_restore renders SQL and psql applies it, instead of pg_restore connecting
   # directly: a newer pg_restore emits settings older servers reject
   # (e.g. "SET transaction_timeout" from v17), which are dropped from the preamble here.
   # The preamble is a few dozen lines; only the first 100 are filtered so a table row
   # that happens to look like this setting is never touched.
-  info "restoring into ${RESTORE_DATABASE} on ${RESTORE_HOST}:${RESTORE_PORT} (sslmode=${PGSSLMODE})"
+  info "restoring into ${RESTORE_DATABASE} on ${RESTORE_HOST}:${RESTORE_PORT} (PostgreSQL ${server_major}, sslmode=${PGSSLMODE})"
   pg_restore --file=- "${restore_opts[@]}" "${extra_opts[@]}" "$local_file" \
     | awk 'NR <= 100 && /^SET transaction_timeout = /{ next } { print }' \
-    | PGPASSWORD="$RESTORE_PASSWORD" psql \
-      --host="$RESTORE_HOST" \
-      --port="$RESTORE_PORT" \
-      --username="$RESTORE_USER" \
-      --dbname="$RESTORE_DATABASE" \
-      --no-password \
-      --no-psqlrc \
-      --quiet \
-      --set=ON_ERROR_STOP=1 \
-      "${psql_opts[@]}" \
-      >/dev/null
+    | restore_psql "${psql_opts[@]}" >/dev/null
 
   info "restore finished: ${RESTORE_DATABASE} from ${file_name}"
 }

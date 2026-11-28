@@ -7,7 +7,7 @@
 #
 # Environment:
 #   SOURCE_PG_VERSION  postgres version to back up from (default 15)
-#   TARGET_PG_VERSION  postgres version to restore into, also used for the TLS server (default 18)
+#   TARGET_PG_VERSION  postgres version to restore into, also used for the TLS server (default 19)
 #   SKIP_BUILD         set to reuse an already built image
 #   S3_IMAGE           S3-compatible server image (default chrislusf/seaweedfs:4.53)
 
@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 
 IMAGE="${1:-postgresql-backup-restore:e2e}"
 SOURCE_PG_VERSION="${SOURCE_PG_VERSION:-15}"
-TARGET_PG_VERSION="${TARGET_PG_VERSION:-18}"
+TARGET_PG_VERSION="${TARGET_PG_VERSION:-19}"
 S3_IMAGE="${S3_IMAGE:-chrislusf/seaweedfs:4.53}"
 ID="pgbr-e2e-$$"
 NET="$ID"
@@ -55,6 +55,7 @@ fi
 
 AGE_KEY="$(docker run --rm --entrypoint age-keygen "$IMAGE" 2>/dev/null)"
 AGE_PUB="$(grep -o 'age1[0-9a-z]*' <<<"$AGE_KEY")"
+CLIENT_MAJOR="$(docker run --rm --entrypoint pg_restore "$IMAGE" --version | grep -oE '[0-9]+' | head -n 1)"
 
 log "generating TLS certificates (test CA, server certificate for $ID-tls, unrelated CA)"
 docker volume create "$ID-certs" >/dev/null
@@ -73,8 +74,9 @@ docker run --rm -v "$ID-certs:/certs" alpine:3.24 sh -euc "
 
 log "starting postgres ${SOURCE_PG_VERSION} (source), postgres ${TARGET_PG_VERSION} (target) and an S3 server (SeaweedFS)"
 docker network create "$NET" >/dev/null
-docker run -d --name "$ID-src" --network "$NET" -e POSTGRES_PASSWORD="$PASS" "postgres:${SOURCE_PG_VERSION}-alpine" >/dev/null
-docker run -d --name "$ID-dst" --network "$NET" -e POSTGRES_PASSWORD="$PASS" "postgres:${TARGET_PG_VERSION}-alpine" >/dev/null
+# No autovacuum: statistics found after a restore must come from the dump, not from an ANALYZE
+docker run -d --name "$ID-src" --network "$NET" -e POSTGRES_PASSWORD="$PASS" "postgres:${SOURCE_PG_VERSION}-alpine" -c autovacuum=off >/dev/null
+docker run -d --name "$ID-dst" --network "$NET" -e POSTGRES_PASSWORD="$PASS" "postgres:${TARGET_PG_VERSION}-alpine" -c autovacuum=off >/dev/null
 docker run -d --name "$ID-s3" --network "$NET" \
   -e AWS_ACCESS_KEY_ID=test-key -e AWS_SECRET_ACCESS_KEY=test-secret "$S3_IMAGE" server -s3 -dir=/data >/dev/null
 # TLS-only server, also reachable under an alias that is not in its certificate
@@ -166,9 +168,17 @@ stale="$(psql_in "$ID-dst" app_staging 'SELECT count(*) FROM public.users WHERE 
 [[ "$invoices" == 500 ]] || fail "expected 500 invoices, got $invoices"
 [[ "$stale" == 0 ]] || fail "stale data was not replaced"
 
-log "unencrypted backup + restore of a specific file"
+latest_backup() { run "$IMAGE" list | tail -n 1; }
+# Table of contents of an unencrypted backup of app
+# shellcheck disable=SC2016 # expanded by the shell in the container
+archive_listing() {
+  run --entrypoint sh "$IMAGE" -c 'rclone copyto "e2e:backups/postgresql/app/$1" /tmp/a.dump && pg_restore --list /tmp/a.dump' _ "$1"
+}
+
+log "unencrypted backup + restore of a specific file, PG_DUMP_EXTRA_OPTS overrides the default compression"
 run -e PG_DUMP_EXTRA_OPTS="--compress=9" "$IMAGE" backup
-file="$(run "$IMAGE" list | grep -E '\.dump$' | tail -n 1)"
+file="$(latest_backup)"
+grep -q 'Compression: gzip' <<<"$(archive_listing "$file")" || fail "--compress=9 did not override the default compression"
 run -e RESTORE_CONFIRM=app_staging "$IMAGE" restore "$file"
 
 log "S3_UPLOAD_EXTRA_OPTS with rclone flags (multipart upload, checksum verified by rclone)"
@@ -183,6 +193,47 @@ psql_in "$ID-src" postgres "CREATE DATABASE app_old"
 run -e RESTORE_CONFIRM=app_old -e RESTORE_DATABASE=app_old -e RESTORE_HOST="$ID-src" "$IMAGE" restore "$file"
 users="$(psql_in "$ID-src" app_old 'SELECT count(*) FROM public.users')"
 [[ "$users" == 1000 ]] || fail "expected 1000 users in app_old, got $users"
+
+# Restores the latest backup into database $2 on server $1 and checks the planner statistics:
+# loaded from the dump on a server of the client tools' version, skipped on an older one.
+restore_with_statistics() {
+  local container="$1" db="$2" out major rel_stats col_stats
+  out="$(run -e RESTORE_CONFIRM="$db" -e RESTORE_DATABASE="$db" -e RESTORE_HOST="$container" "$IMAGE" restore 2>&1)" \
+    || fail "restore of a dump with statistics into $container failed: $out"
+  major="$(($(psql_in "$container" postgres 'SHOW server_version_num') / 10000))"
+  rel_stats="$(psql_in "$container" "$db" "SELECT reltuples::int FROM pg_class WHERE oid = 'public.users'::regclass")"
+  col_stats="$(psql_in "$container" "$db" "SELECT count(*) FROM pg_stats WHERE schemaname = 'public' AND tablename = 'users'")"
+  if ((major >= CLIENT_MAJOR)); then
+    [[ "$rel_stats" == 1000 && "$col_stats" -gt 0 ]] \
+      || fail "statistics not restored into PostgreSQL $major (reltuples $rel_stats, pg_stats rows $col_stats)"
+  else
+    grep -q 'statistics in the dump are not restored' <<<"$out" || fail "skipped statistics not reported: $out"
+    [[ "$col_stats" == 0 ]] || fail "statistics restored into PostgreSQL $major"
+  fi
+}
+
+log "default backup: zstd, with statistics (including extended statistics), restored into both servers"
+psql_in "$ID-src" app "CREATE STATISTICS public.users_stats (ndistinct, dependencies) ON id, name FROM public.users; ANALYZE"
+run "$IMAGE" backup
+toc="$(archive_listing "$(latest_backup)")"
+grep -q 'Compression: zstd' <<<"$toc" || fail "default backup is not compressed with zstd"
+grep -q ' STATISTICS DATA ' <<<"$toc" || fail "default backup has no statistics"
+restore_with_statistics "$ID-dst" app_staging
+restore_with_statistics "$ID-src" app_old
+
+log "no statistics with --exclude-table-data (they contain column values), unless asked for"
+out="$(run -e PG_DUMP_EXTRA_OPTS="--exclude-table-data=billing.invoices" "$IMAGE" backup 2>&1)" || fail "backup failed: $out"
+grep -q 'statistics are not dumped' <<<"$out" || fail "skipped statistics not reported: $out"
+if grep -q ' STATISTICS DATA ' <<<"$(archive_listing "$(latest_backup)")"; then
+  fail "backup with --exclude-table-data has statistics"
+fi
+run -e PG_DUMP_EXTRA_OPTS="--exclude-table-data=billing.invoices --statistics" "$IMAGE" backup
+grep -q ' STATISTICS DATA ' <<<"$(archive_listing "$(latest_backup)")" || fail "--statistics was not honored"
+
+log "options that can't be combined with --statistics don't get it"
+for opts in --schema-only --data-only --no-statistics; do
+  run -e PG_DUMP_EXTRA_OPTS="$opts" "$IMAGE" backup >/dev/null 2>&1 || fail "backup with $opts failed"
+done
 
 log "failed restore must exit non-zero"
 if run -e RESTORE_CONFIRM=app_staging -e RESTORE_USER=nobody "$IMAGE" restore "$file"; then
