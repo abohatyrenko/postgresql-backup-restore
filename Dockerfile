@@ -1,6 +1,6 @@
 # pg_dump/pg_restore must be >= the server major version.
 # A newer client can dump/restore older servers, so the latest major is a safe default.
-ARG PG_VERSION=18
+ARG PG_VERSION=19
 # Both stages use the same Alpine release, so the client tools run against the
 # library versions they were built with.
 ARG ALPINE_VERSION=3.24

@@ -5,8 +5,8 @@ type: application
 
 # The chart and the image share one version: version, appVersion and the image in
 # artifacthub.io/images below must be equal (checked by scripts/check-version.sh).
-version: 3.0.0
-appVersion: "3.0.0"
+version: 3.1.0
+appVersion: "3.1.0"
 
 kubeVersion: ">=1.21.0-0"
 home: https://github.com/abohatyrenko/postgresql-backup-restore
@@ -38,25 +38,15 @@ annotations:
       url: https://hub.docker.com/r/abohatyrenko/postgresql-backup-restore
   artifacthub.io/images: |
     - name: postgresql-backup-restore
-      image: abohatyrenko/postgresql-backup-restore:3.0.0
+      image: abohatyrenko/postgresql-backup-restore:3.1.0
   artifacthub.io/changes: |
     - kind: changed
-      description: "Breaking: connection variables follow one scheme, e.g. BACKUP_HOST, BACKUP_PASSWORD, RESTORE_DATABASE"
+      description: "New default: backups are compressed with zstd instead of gzip, several times faster at about the same size. PG_DUMP_EXTRA_OPTS=--compress=gzip restores the old behavior"
     - kind: changed
-      description: "Breaking: Secret keys are named after the variables they set (BACKUP_PASSWORD, AWS_ACCESS_KEY_ID, ...); dbPasswordSecret became backup.passwordSecret / restore.passwordSecret"
+      description: "New default: backups include the planner statistics (pg_dump --statistics), so a restored database has good query plans before its first ANALYZE. Not with --exclude-table-data, as statistics contain column values; PG_DUMP_EXTRA_OPTS=--no-statistics turns them off"
     - kind: changed
-      description: "Breaking: the chart is published to oci://ghcr.io/abohatyrenko/charts, the Helm repository on GitHub Pages is gone"
-    - kind: changed
-      description: "Breaking: AWS_REGION has no default (was eu-central-1)"
+      description: PostgreSQL 19 client tools, so servers up to version 19 can be backed up
     - kind: added
-      description: Values are validated with a JSON schema, a misspelled value fails the install
+      description: A restore into a server older than the client tools skips the statistics, which such a server can't load, and logs it
     - kind: changed
-      description: PostgreSQL 18 client tools, so servers up to version 18 can be backed up
-    - kind: fixed
-      description: A backup or restore killed by SIGTERM (job deadline, pod eviction) is reported as failed to Slack and the heartbeat, not as a success
-    - kind: fixed
-      description: BACKUP_KEEP_DAYS with a leading zero (e.g. 08) no longer skips the cleanup silently
-    - kind: changed
-      description: A failed cleanup of expired backups is reported (log, Slack) without failing the backup, which is already uploaded
-    - kind: fixed
-      description: deployNotification no longer fails the release when the Secret has no SLACK_WEBHOOK_URL key; its pod follows nodeSelector and tolerations
+      description: A restore checks the connection to the target database before it downloads the backup

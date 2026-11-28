@@ -7,9 +7,17 @@ Logical backups (`pg_dump`, custom format) of a PostgreSQL database to any S3-co
 (AWS S3, DigitalOcean Spaces, MinIO, ...) and restore from them. Ships as a Docker image and a Helm chart
 that runs backups as a Kubernetes CronJob.
 
+> [!IMPORTANT]
+> **New defaults in 3.1.0:** backups are compressed with **zstd** (was gzip) and include the **planner statistics**.
+> Restoring them needs `pg_restore` 17 or newer, which archives of the PostgreSQL 19 client tools need anyway;
+> this image's own restore handles everything, including restores into older servers.
+> Opt out with `PG_DUMP_EXTRA_OPTS="--compress=gzip --no-statistics"`. See [Compression](#compression) and
+> [Planner statistics](#planner-statistics).
+
 Features:
 
-- PostgreSQL 18 client tools: backs up servers from 9.2 to 18, restores into older servers too (as long as the dump uses no newer features)
+- PostgreSQL 19 client tools: backs up servers from 9.2 to 19, restores into older servers too (as long as the dump uses no newer features)
+- zstd compression and planner statistics in every backup, so a restored database is fast right away
 - every dump is validated with `pg_restore --list`, rclone verifies size and checksum of the upload
 - optional client-side encryption with [age](https://age-encryption.org)
 - retention (`BACKUP_KEEP_DAYS`)
@@ -66,7 +74,7 @@ The script also runs outside Docker; it needs `bash`, `pg_dump`/`pg_restore`/`ps
 | `BACKUP_PORT` | `5432` | DigitalOcean managed databases use `25060` |
 | `BACKUP_USER` | (required) | |
 | `BACKUP_PASSWORD` | | |
-| `PG_DUMP_EXTRA_OPTS` | | e.g. `--schema=public` or `--exclude-table-data=audit_log` |
+| `PG_DUMP_EXTRA_OPTS` | | Extra `pg_dump` options, e.g. `--schema=public` or `--exclude-table-data=audit_log`. They come after the defaults `--compress=zstd --statistics` and override them |
 | `BACKUP_KEEP_DAYS` | `0` (keep all) | Delete backups older than N days after a successful backup. The newest backup is never deleted. A failed cleanup is reported (log, Slack) without failing the backup |
 | `AGE_RECIPIENTS` | | age public key(s), comma or space separated. When set, backups are encrypted |
 
@@ -85,7 +93,7 @@ The script also runs outside Docker; it needs `bash`, `pg_dump`/`pg_restore`/`ps
 | `RESTORE_CLEAN` | `true` | Drop existing objects before restoring them |
 | `RESTORE_NO_OWNER` / `RESTORE_NO_PRIVILEGES` | `true` | Skip ownership / GRANTs from the dump (useful when roles differ between environments) |
 | `RESTORE_SINGLE_TRANSACTION` | `true` | All or nothing |
-| `PG_RESTORE_EXTRA_OPTS` | | Extra `pg_restore` options |
+| `PG_RESTORE_EXTRA_OPTS` | | Extra `pg_restore` options, e.g. `--no-statistics` |
 | `AGE_IDENTITY` / `AGE_IDENTITY_FILE` | | age secret key (content or file path) to decrypt `.age` backups |
 
 **Connection, notifications**
@@ -125,11 +133,42 @@ docker run --rm \
 
 Test your restores regularly, e.g. with a scheduled restore into a scratch database.
 
+### Compression
+
+Backups are compressed with zstd (`--compress=zstd`, level 3): about the size of gzip, several times faster to
+compress and to decompress. For another method or level, e.g. `PG_DUMP_EXTRA_OPTS=--compress=zstd:9` or
+`--compress=gzip`. Note that `--compress=9` (or `-Z 9`) means gzip level 9. Older gzip backups restore as before.
+
+The archive format of the PostgreSQL 19 client tools can only be read by `pg_restore` 17 or newer, whatever the
+compression (zstd needs 16), so restoring by hand needs a recent `pg_restore`, e.g. from this image.
+
+### Planner statistics
+
+Backups contain the optimizer statistics (`pg_dump --statistics`, including extended statistics from
+`CREATE STATISTICS` on PostgreSQL 19 servers), so a restored database has good query plans right away instead of
+slow ones until autovacuum gets to `ANALYZE` it. They add little to the backup.
+
+- A restore into a server older than the client tools (now 19) skips them, as such a server can't load them, and
+  logs it; run `ANALYZE` there after the restore. Restoring such a backup by hand into an older server needs
+  `pg_restore --no-statistics`.
+- Statistics contain column values (most common values, histogram bounds). So they are not dumped when
+  `PG_DUMP_EXTRA_OPTS` uses `--exclude-table-data` (add `--statistics` to dump them anyway), and they are encrypted
+  with the rest of the backup when `AGE_RECIPIENTS` is set.
+- Not added with `--schema-only` or `--data-only`, which can't be combined with them. `--no-statistics` turns them off.
+
+### Upgrading to PostgreSQL 19
+
+- PostgreSQL 19 always runs with `standard_conforming_strings = on`. A backup of a server that had it `off`, made by an
+  image with older client tools (before 3.1.0), can't be restored into PostgreSQL 19; make a new backup first.
+- On PostgreSQL 19 servers, members of `pg_read_all_data` can also read large objects, so a backup role no longer needs
+  more than that.
+- MD5 password authentication logs a deprecation warning on PostgreSQL 19; switch the backup and restore roles to SCRAM.
+
 ## Recommendations for production
 
 - Enable versioning and Object Lock (or at least a lifecycle rule) on the bucket, and give the backup
   credentials only `s3:PutObject`, `s3:GetObject`, `s3:ListBucket` (+ `s3:DeleteObject` if `BACKUP_KEEP_DAYS` is used).
-- Use a database role with read-only access for backups.
+- Use a database role with read-only access for backups, e.g. a member of `pg_read_all_data`.
 - Set `HEARTBEAT_URL` or alert on failed Kubernetes Jobs (e.g. `kube_job_status_failed` from kube-state-metrics).
 - Logical dumps give daily (or hourly) restore points. If you need point-in-time recovery,
   use the provider's PITR or WAL archiving tools ([WAL-G](https://github.com/wal-g/wal-g), [pgBackRest](https://pgbackrest.org)) in addition.
@@ -142,10 +181,12 @@ See the [chart README](helm/README.md).
 
 Every CI run executes [`test/e2e.sh`](test/e2e.sh) against real PostgreSQL servers and an S3-compatible
 server ([SeaweedFS](https://github.com/seaweedfs/seaweedfs)) in Docker, twice: with a backup of PostgreSQL 15 (the oldest
-supported major) restored into 18 (the newest), and a backup of 18 restored into 17:
+supported major) restored into 19 (the newest), and a backup of 19 restored into 18:
 
 - encrypted and plain backup/restore, retention, restore of the latest or a specific backup, repeated restores
 - restore into an older server, rollback of a restore that fails midway
+- zstd by default and overridden by `PG_DUMP_EXTRA_OPTS`; planner statistics restored into a PostgreSQL 19 server and
+  skipped for an older one, left out with `--exclude-table-data` and options they can't be combined with
 - restore guard, missing decryption key and bad credentials fail the job; a backup killed by `SIGTERM` (job deadline, eviction) is reported as failed
 - TLS: `verify-full` with a CA certificate; an unknown CA, a host name mismatch and a server without TLS are rejected
 - AWS credentials from a shared credentials file instead of environment variables; no credentials or a bucket that can't be listed fail the job
@@ -167,7 +208,7 @@ docker build -t postgresql-backup-restore .
 test/e2e.sh   # see "What is tested" above
 ```
 
-Older PostgreSQL client versions: `docker build --build-arg PG_VERSION=17 .` (any major that has an official
+Older PostgreSQL client versions: `docker build --build-arg PG_VERSION=18 .` (any major that has an official
 `postgres:<major>-alpine<ALPINE_VERSION>` image; only its client tools are copied into the image).
 
 ### Release
