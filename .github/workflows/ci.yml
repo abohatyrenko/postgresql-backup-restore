@@ -82,21 +82,63 @@ jobs:
             exit 1
           fi
 
+  # Source -> target server versions, in parallel jobs. Up: from the oldest supported major to
+  # the newest. Down: from the newest to the one before it, the usual way back after an upgrade.
   e2e:
+    name: e2e (${{ matrix.source }} -> ${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: 15
+            target: 19
+          - source: 19
+            target: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Backup/restore against PostgreSQL ${{ matrix.source }} -> ${{ matrix.target }}
+        run: SOURCE_PG_VERSION=${{ matrix.source }} TARGET_PG_VERSION=${{ matrix.target }} test/e2e.sh
+
+  # Builds and scans the image in parallel with the tests; only publish waits for them
+  image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Source -> target server versions. Up: from the oldest supported major to the newest.
-      # Down: from the newest to the one before it, the usual way back after an upgrade.
-      - name: Backup/restore against PostgreSQL 15 -> 19
-        run: SOURCE_PG_VERSION=15 TARGET_PG_VERSION=19 test/e2e.sh
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
-      - name: Backup/restore against PostgreSQL 19 -> 18
-        run: SKIP_BUILD=1 SOURCE_PG_VERSION=19 TARGET_PG_VERSION=18 test/e2e.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-  docker:
-    needs: [lint, e2e]
+      # No layer cache: a cached "apk add" layer is only invalidated by a Dockerfile or base image
+      # change, so package security fixes would never get into the image
+      - name: Build image for scanning
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: postgresql-backup-restore:scan
+          pull: true
+
+      - name: Scan image for vulnerabilities
+        uses: ./.github/actions/trivy-scan
+        with:
+          image: postgresql-backup-restore:scan
+
+      # On a tag, publish builds both platforms anyway
+      - name: Build for all platforms
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          pull: true
+
+  # Only after the tests passed and the scan found nothing
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [lint, e2e, image]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -115,24 +157,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # No layer cache: a cached "apk add" layer is only invalidated by a Dockerfile or base image
-      # change, so package security fixes would never get into the image
-      - name: Build image for scanning
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          load: true
-          tags: postgresql-backup-restore:scan
-          pull: true
-
-      # Before anything is published
-      - name: Scan image for vulnerabilities
-        uses: ./.github/actions/trivy-scan
-        with:
-          image: postgresql-backup-restore:scan
-
       - name: Login to Docker Hub
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -143,7 +168,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           pull: true
@@ -151,7 +176,7 @@ jobs:
   # After the image, so that a published chart never points to an image that doesn't exist yet
   chart:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: docker
+    needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: read
