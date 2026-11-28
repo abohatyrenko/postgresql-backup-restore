@@ -219,8 +219,9 @@ The chart and the image share one version: `X.Y.Z` means chart `X.Y.Z` with imag
    `artifacthub.io/changes` there.
 2. Merge the PR.
 3. Push the tag `vX.Y.Z` on the merge commit. CI checks that the tag matches the chart version, scans the image,
-   publishes it to Docker Hub and then publishes the chart to `oci://ghcr.io/abohatyrenko/charts`.
-4. Create the GitHub Release for the tag.
+   publishes it to Docker Hub, publishes the chart to `oci://ghcr.io/abohatyrenko/charts` and creates the
+   GitHub release with the changes from `artifacthub.io/changes` (see `scripts/release-notes.sh`). A release that
+   exists already is left as it is. To reword the notes afterwards: `gh release edit vX.Y.Z --notes-file notes.md`.
 
 Release candidates (`vX.Y.Z-rc.N`) are published without the `latest` and `X.Y` tags; pre-release chart
 versions are only installed with `--devel` or an explicit `--version`.

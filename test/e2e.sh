@@ -27,6 +27,8 @@ log() { printf '\n==> %s\n' "$*"; }
 fail() { printf '\nFAIL: %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
+  # Containers still being started in the background would be left behind
+  if [[ -n "${servers_pid:-}" ]]; then wait "$servers_pid" 2>/dev/null || true; fi
   docker rm -f "$ID-src" "$ID-dst" "$ID-tls" "$ID-s3" >/dev/null 2>&1 || true
   docker volume rm "$ID-certs" "$ID-aws" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
@@ -48,18 +50,11 @@ psql_in() {
   docker exec -e PGPASSWORD="$PASS" "$container" psql -U postgres -d "$db" -tAX -v ON_ERROR_STOP=1 -c "$sql"
 }
 
-if [[ -z "${SKIP_BUILD:-}" ]]; then
-  log "building image $IMAGE"
-  docker build -t "$IMAGE" .
-fi
-
-AGE_KEY="$(docker run --rm --entrypoint age-keygen "$IMAGE" 2>/dev/null)"
-AGE_PUB="$(grep -o 'age1[0-9a-z]*' <<<"$AGE_KEY")"
-CLIENT_MAJOR="$(docker run --rm --entrypoint pg_restore "$IMAGE" --version | grep -oE '[0-9]+' | head -n 1)"
-
-log "generating TLS certificates (test CA, server certificate for $ID-tls, unrelated CA)"
-docker volume create "$ID-certs" >/dev/null
-docker run --rm -v "$ID-certs:/certs" alpine:3.24 sh -euc "
+# In the background, so that pulling the images and starting the servers overlap with the build
+start_servers() {
+  log "generating TLS certificates (test CA, server certificate for $ID-tls, unrelated CA)"
+  docker volume create "$ID-certs" >/dev/null
+  docker run --rm -v "$ID-certs:/certs" alpine:3.24 sh -euc "
   apk add --no-cache -q openssl >/dev/null
   cd /certs
   for ca in ca other-ca; do
@@ -72,17 +67,31 @@ docker run --rm -v "$ID-certs:/certs" alpine:3.24 sh -euc "
   chmod 600 server.key
   chmod 644 ca.crt other-ca.crt"
 
-log "starting postgres ${SOURCE_PG_VERSION} (source), postgres ${TARGET_PG_VERSION} (target) and an S3 server (SeaweedFS)"
-docker network create "$NET" >/dev/null
-# No autovacuum: statistics found after a restore must come from the dump, not from an ANALYZE
-docker run -d --name "$ID-src" --network "$NET" -e POSTGRES_PASSWORD="$PASS" "postgres:${SOURCE_PG_VERSION}-alpine" -c autovacuum=off >/dev/null
-docker run -d --name "$ID-dst" --network "$NET" -e POSTGRES_PASSWORD="$PASS" "postgres:${TARGET_PG_VERSION}-alpine" -c autovacuum=off >/dev/null
-docker run -d --name "$ID-s3" --network "$NET" \
-  -e AWS_ACCESS_KEY_ID=test-key -e AWS_SECRET_ACCESS_KEY=test-secret "$S3_IMAGE" server -s3 -dir=/data >/dev/null
-# TLS-only server, also reachable under an alias that is not in its certificate
-docker run -d --name "$ID-tls" --network "$NET" --network-alias "$ID-tls-alias" \
-  -v "$ID-certs:/certs:ro" -e POSTGRES_PASSWORD="$PASS" "postgres:${TARGET_PG_VERSION}-alpine" \
-  -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key >/dev/null
+  log "starting postgres ${SOURCE_PG_VERSION} (source), postgres ${TARGET_PG_VERSION} (target) and an S3 server (SeaweedFS)"
+  docker network create "$NET" >/dev/null
+  # No autovacuum: statistics found after a restore must come from the dump, not from an ANALYZE
+  docker run -d --name "$ID-src" --network "$NET" -e POSTGRES_PASSWORD="$PASS" "postgres:${SOURCE_PG_VERSION}-alpine" -c autovacuum=off >/dev/null
+  docker run -d --name "$ID-dst" --network "$NET" -e POSTGRES_PASSWORD="$PASS" "postgres:${TARGET_PG_VERSION}-alpine" -c autovacuum=off >/dev/null
+  docker run -d --name "$ID-s3" --network "$NET" \
+    -e AWS_ACCESS_KEY_ID=test-key -e AWS_SECRET_ACCESS_KEY=test-secret "$S3_IMAGE" server -s3 -dir=/data >/dev/null
+  # TLS-only server, also reachable under an alias that is not in its certificate
+  docker run -d --name "$ID-tls" --network "$NET" --network-alias "$ID-tls-alias" \
+    -v "$ID-certs:/certs:ro" -e POSTGRES_PASSWORD="$PASS" "postgres:${TARGET_PG_VERSION}-alpine" \
+    -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key >/dev/null
+}
+start_servers &
+servers_pid=$!
+
+if [[ -z "${SKIP_BUILD:-}" ]]; then
+  log "building image $IMAGE"
+  docker build -t "$IMAGE" .
+fi
+
+AGE_KEY="$(docker run --rm --entrypoint age-keygen "$IMAGE" 2>/dev/null)"
+AGE_PUB="$(grep -o 'age1[0-9a-z]*' <<<"$AGE_KEY")"
+CLIENT_MAJOR="$(docker run --rm --entrypoint pg_restore "$IMAGE" --version | grep -oE '[0-9]+' | head -n 1)"
+
+wait "$servers_pid" || fail "could not start the servers"
 wait_pg "$ID-src"
 wait_pg "$ID-dst"
 wait_pg "$ID-tls"
@@ -309,7 +318,14 @@ fi
 log "backup killed by SIGTERM (job deadline, pod eviction) must be reported as failed"
 # pg_dump waits for the table lock, so the backup is still running when it is stopped
 docker exec -d -e PGPASSWORD="$PASS" "$ID-src" psql -U postgres -d app -c "BEGIN; LOCK TABLE public.users; SELECT pg_sleep(60)"
-(sleep 5 && docker stop "$ID-killed" >/dev/null) &
+# Stopped once pg_dump is waiting for the lock, i.e. in the middle of the dump
+(
+  for _ in $(seq 120); do
+    [[ "$(psql_in "$ID-src" postgres "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'pg_dump' AND wait_event_type = 'Lock'")" != 0 ]] && break
+    sleep 0.25
+  done
+  docker stop "$ID-killed" >/dev/null
+) &
 out="$(run --name "$ID-killed" "$IMAGE" backup 2>&1)" || true
 wait
 grep -q 'dumping' <<<"$out" || fail "the backup did not start: $out"
