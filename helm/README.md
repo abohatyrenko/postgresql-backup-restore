@@ -2,11 +2,6 @@
 
 Runs [postgresql-backup-restore](https://github.com/abohatyrenko/postgresql-backup-restore#readme) as a Kubernetes CronJob, plus an optional on-demand restore job.
 
-> [!IMPORTANT]
-> **New defaults in 3.1.0:** backups are compressed with zstd and include the planner statistics, see the
-> [project README](https://github.com/abohatyrenko/postgresql-backup-restore#compression). To keep the old format:
-> `backup.env.PG_DUMP_EXTRA_OPTS: "--compress=gzip --no-statistics"`.
-
 ## Install
 
 ```sh
