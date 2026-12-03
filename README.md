@@ -7,25 +7,14 @@ Logical backups (`pg_dump`, custom format) of a PostgreSQL database to any S3-co
 (AWS S3, DigitalOcean Spaces, MinIO, ...) and restore from them. Ships as a Docker image and a Helm chart
 that runs backups as a Kubernetes CronJob.
 
-> [!IMPORTANT]
-> **New defaults in 3.1.0:** backups are compressed with **zstd** (was gzip) and include the **planner statistics**.
-> Restoring them needs `pg_restore` 17 or newer, which archives of the PostgreSQL 19 client tools need anyway;
-> this image's own restore handles everything, including restores into older servers.
-> Opt out with `PG_DUMP_EXTRA_OPTS="--compress=gzip --no-statistics"`. See [Compression](#compression) and
-> [Planner statistics](#planner-statistics).
-
 Features:
 
 - PostgreSQL 19 client tools: backs up servers from 9.2 to 19, restores into older servers too (as long as the dump uses no newer features)
 - zstd compression and planner statistics in every backup, so a restored database is fast right away
 - every dump is validated with `pg_restore --list`, rclone verifies size and checksum of the upload
 - optional client-side encryption with [age](https://age-encryption.org)
-- retention (`BACKUP_KEEP_DAYS`)
-- atomic restore (single transaction): a failed restore leaves the target database untouched
-- restore guard: a restore only runs when `RESTORE_CONFIRM` equals the target database name
+- atomic restore (single transaction) that only runs when `RESTORE_CONFIRM` equals the target database name
 - Slack notifications and heartbeat pings (healthchecks.io, Better Stack, Cronitor, ...)
-- TLS required by default (`PGSSLMODE=require`)
-- AWS credentials from env vars or the default credential chain (IRSA, instance profile, ...)
 - non-root, read-only root filesystem friendly image for `linux/amd64` and `linux/arm64`
 
 ## Usage
@@ -127,48 +116,35 @@ docker run --rm \
   -e RESTORE_DATABASE=app_staging -e RESTORE_CONFIRM=app_staging \
   -e RESTORE_HOST=staging-db.example.com \
   -e RESTORE_USER=app_staging -e RESTORE_PASSWORD=... \
-  abohatyrenko/postgresql-backup-restore restore                 # latest
-  # ...                                   restore app-20261030T110000Z.dump
+  abohatyrenko/postgresql-backup-restore restore
 ```
 
-Test your restores regularly, e.g. with a scheduled restore into a scratch database.
+This restores the latest backup; add a file name (`restore app-20261030T110000Z.dump`) for a specific one.
+Archives of the PostgreSQL 19 client tools need `pg_restore` 17 or newer, so restoring by hand needs a recent
+`pg_restore`, e.g. from this image.
 
-### Compression
+A backup of a server with `standard_conforming_strings = off`, made by an image older than 3.1.0, can't be
+restored into PostgreSQL 19; make a new backup first.
 
-Backups are compressed with zstd (`--compress=zstd`, level 3): about the size of gzip, several times faster to
-compress and to decompress. For another method or level, e.g. `PG_DUMP_EXTRA_OPTS=--compress=zstd:9` or
-`--compress=gzip`. Note that `--compress=9` (or `-Z 9`) means gzip level 9. Older gzip backups restore as before.
+### Compression and planner statistics
 
-The archive format of the PostgreSQL 19 client tools can only be read by `pg_restore` 17 or newer, whatever the
-compression (zstd needs 16), so restoring by hand needs a recent `pg_restore`, e.g. from this image.
+Backups are compressed with zstd (level 3: about the size of gzip, several times faster) and contain the planner
+statistics, so a restored database has good query plans before its first `ANALYZE`. To change that, use
+`PG_DUMP_EXTRA_OPTS`, e.g. `--compress=zstd:9`, `--compress=gzip` (note that `--compress=9` means gzip level 9)
+or `--no-statistics`. Older gzip backups restore as before.
 
-### Planner statistics
-
-Backups contain the optimizer statistics (`pg_dump --statistics`, including extended statistics from
-`CREATE STATISTICS` on PostgreSQL 19 servers), so a restored database has good query plans right away instead of
-slow ones until autovacuum gets to `ANALYZE` it. They add little to the backup.
-
-- A restore into a server older than the client tools (now 19) skips them, as such a server can't load them, and
-  logs it; run `ANALYZE` there after the restore. Restoring such a backup by hand into an older server needs
-  `pg_restore --no-statistics`.
-- Statistics contain column values (most common values, histogram bounds). So they are not dumped when
-  `PG_DUMP_EXTRA_OPTS` uses `--exclude-table-data` (add `--statistics` to dump them anyway), and they are encrypted
-  with the rest of the backup when `AGE_RECIPIENTS` is set.
-- Not added with `--schema-only` or `--data-only`, which can't be combined with them. `--no-statistics` turns them off.
-
-### Upgrading to PostgreSQL 19
-
-- PostgreSQL 19 always runs with `standard_conforming_strings = on`. A backup of a server that had it `off`, made by an
-  image with older client tools (before 3.1.0), can't be restored into PostgreSQL 19; make a new backup first.
-- On PostgreSQL 19 servers, members of `pg_read_all_data` can also read large objects, so a backup role no longer needs
-  more than that.
-- MD5 password authentication logs a deprecation warning on PostgreSQL 19; switch the backup and restore roles to SCRAM.
+- A restore into a server older than the client tools skips the statistics and logs it; run `ANALYZE` there afterwards.
+  By hand, such a restore needs `pg_restore --no-statistics`.
+- Statistics contain column values, so they are left out with `--exclude-table-data` (add `--statistics` to keep
+  them) and encrypted with the rest of the backup.
+- They can't be combined with `--schema-only` or `--data-only` and are left out there.
 
 ## Recommendations for production
 
 - Enable versioning and Object Lock (or at least a lifecycle rule) on the bucket, and give the backup
   credentials only `s3:PutObject`, `s3:GetObject`, `s3:ListBucket` (+ `s3:DeleteObject` if `BACKUP_KEEP_DAYS` is used).
 - Use a database role with read-only access for backups, e.g. a member of `pg_read_all_data`.
+- Test your restores regularly, e.g. with a scheduled restore into a scratch database.
 - Set `HEARTBEAT_URL` or alert on failed Kubernetes Jobs (e.g. `kube_job_status_failed` from kube-state-metrics).
 - Logical dumps give daily (or hourly) restore points. If you need point-in-time recovery,
   use the provider's PITR or WAL archiving tools ([WAL-G](https://github.com/wal-g/wal-g), [pgBackRest](https://pgbackrest.org)) in addition.
@@ -179,52 +155,25 @@ See the [chart README](helm/README.md).
 
 ## What is tested
 
-Every CI run executes [`test/e2e.sh`](test/e2e.sh) against real PostgreSQL servers and an S3-compatible
-server ([SeaweedFS](https://github.com/seaweedfs/seaweedfs)) in Docker, twice: with a backup of PostgreSQL 15 (the oldest
-supported major) restored into 19 (the newest), and a backup of 19 restored into 18:
-
-- encrypted and plain backup/restore, retention, restore of the latest or a specific backup, repeated restores
-- restore into an older server, rollback of a restore that fails midway
-- zstd by default and overridden by `PG_DUMP_EXTRA_OPTS`; planner statistics restored into a PostgreSQL 19 server and
-  skipped for an older one, left out with `--exclude-table-data` and options they can't be combined with
-- restore guard, missing decryption key and bad credentials fail the job; a backup killed by `SIGTERM` (job deadline, eviction) is reported as failed
-- TLS: `verify-full` with a CA certificate; an unknown CA, a host name mismatch and a server without TLS are rejected
-- AWS credentials from a shared credentials file instead of environment variables; no credentials or a bucket that can't be listed fail the job
-- rclone flags in `S3_UPLOAD_EXTRA_OPTS` (multipart upload)
-
-The Helm chart is linted, its values are validated against `values.schema.json`, the rendered manifests are
-validated with kubeconform, and it was tested manually in a kind cluster.
-
-The image is scanned with [Trivy](https://trivy.dev) before it is published: CI fails on critical or high
-vulnerabilities that have a fix. The published `latest` image is rescanned every week.
+Every CI run executes [`test/e2e.sh`](test/e2e.sh) against real PostgreSQL servers (15 → 19 and 19 → 18) and an
+S3-compatible server ([SeaweedFS](https://github.com/seaweedfs/seaweedfs)): backup, restore, encryption, retention,
+statistics, TLS, credentials and failure handling. The chart is linted and validated with kubeconform; the image is
+scanned with [Trivy](https://trivy.dev) before publishing and weekly after.
 
 Not tested yet (should work, feedback welcome): DigitalOcean Spaces and other hosted S3-compatible storage,
-managed PostgreSQL services, IRSA / EKS Pod Identity (credentials come from the standard AWS SDK credential chain).
+managed PostgreSQL services, IRSA / EKS Pod Identity.
 
 ## Development
 
 ```sh
 docker build -t postgresql-backup-restore .
-test/e2e.sh   # see "What is tested" above
+test/e2e.sh
 ```
 
 Older PostgreSQL client versions: `docker build --build-arg PG_VERSION=18 .` (any major that has an official
 `postgres:<major>-alpine<ALPINE_VERSION>` image; only its client tools are copied into the image).
 
-### Release
-
-The chart and the image share one version: `X.Y.Z` means chart `X.Y.Z` with image `X.Y.Z`.
-
-1. Run `scripts/release.sh X.Y.Z` (sets the version in `helm/Chart.yaml`) and describe the release in
-   `artifacthub.io/changes` there.
-2. Merge the PR.
-3. Push the tag `vX.Y.Z` on the merge commit. CI checks that the tag matches the chart version, scans the image,
-   publishes it to Docker Hub, publishes the chart to `oci://ghcr.io/abohatyrenko/charts` and creates the
-   GitHub release with the changes from `artifacthub.io/changes` (see `scripts/release-notes.sh`). A release that
-   exists already is left as it is. To reword the notes afterwards: `gh release edit vX.Y.Z --notes-file notes.md`.
-
-Release candidates (`vX.Y.Z-rc.N`) are published without the `latest` and `X.Y` tags; pre-release chart
-versions are only installed with `--devel` or an explicit `--version`.
+Releases: see [`scripts/release.sh`](scripts/release.sh).
 
 ## License
 

@@ -4,6 +4,17 @@
 # and the image in artifacthub.io/images (the chart and the image share one version).
 #
 # Usage: scripts/release.sh X.Y.Z
+#
+# Release steps:
+# 1. Run this script and describe the release in artifacthub.io/changes of helm/Chart.yaml.
+# 2. Merge the PR.
+# 3. Push the tag vX.Y.Z on the merge commit. CI checks that the tag matches the chart version, scans the image,
+#    publishes it to Docker Hub, the chart to oci://ghcr.io/abohatyrenko/charts and creates the GitHub release
+#    from artifacthub.io/changes (scripts/release-notes.sh). An existing release is left as it is; to reword it:
+#    gh release edit vX.Y.Z --notes-file notes.md
+#
+# Release candidates (vX.Y.Z-rc.N) are published without the latest and X.Y tags; pre-release chart versions
+# are only installed with --devel or an explicit --version.
 
 set -Eeuo pipefail
 
@@ -26,4 +37,4 @@ sed -i.bak -E \
 rm "${CHART}.bak"
 
 scripts/check-version.sh
-echo "Next: describe the release in artifacthub.io/changes of ${CHART}, see Release in README.md"
+echo "Next: describe the release in artifacthub.io/changes of ${CHART}, then merge and tag vX.Y.Z (see the top of this script)"
