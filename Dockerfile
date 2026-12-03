@@ -21,8 +21,10 @@ COPY --from=postgres /usr/local/lib/libpq.so.5* /usr/local/lib/
 # follows the PostgreSQL version instead of being kept by hand.
 # rclone comes from Alpine: its package is rebuilt when Go gets security fixes, which the
 # official rclone binaries are not between rclone releases (vulnerability scanners flag those).
-# hadolint ignore=DL3018,SC2046
-RUN apk add --no-cache \
+# apk upgrade: security fixes reach the Alpine repository days before a rebuilt base image.
+# hadolint ignore=DL3017,DL3018,SC2046
+RUN apk upgrade --no-cache \
+ && apk add --no-cache \
       age \
       bash \
       ca-certificates \
