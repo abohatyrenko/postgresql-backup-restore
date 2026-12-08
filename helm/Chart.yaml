@@ -5,8 +5,8 @@ type: application
 
 # The chart and the image share one version: version, appVersion and the image in
 # artifacthub.io/images below must be equal (checked by scripts/check-version.sh).
-version: 3.1.0
-appVersion: "3.1.0"
+version: 3.1.1
+appVersion: "3.1.1"
 
 kubeVersion: ">=1.21.0-0"
 home: https://github.com/abohatyrenko/postgresql-backup-restore
@@ -38,15 +38,9 @@ annotations:
       url: https://hub.docker.com/r/abohatyrenko/postgresql-backup-restore
   artifacthub.io/images: |
     - name: postgresql-backup-restore
-      image: abohatyrenko/postgresql-backup-restore:3.1.0
+      image: abohatyrenko/postgresql-backup-restore:3.1.1
   artifacthub.io/changes: |
+    - kind: security
+      description: "Rebuilt with the fixed Alpine packages: busybox 1.37.0-r32 (CVE-2026-140044) and OpenSSL 3.5.10 (CVE-2026-107494, CVE-2026-124709)"
     - kind: changed
-      description: "New default: backups are compressed with zstd instead of gzip, several times faster at about the same size. PG_DUMP_EXTRA_OPTS=--compress=gzip restores the old behavior"
-    - kind: changed
-      description: "New default: backups include the planner statistics (pg_dump --statistics), so a restored database has good query plans before its first ANALYZE. Not with --exclude-table-data, as statistics contain column values; PG_DUMP_EXTRA_OPTS=--no-statistics turns them off"
-    - kind: changed
-      description: PostgreSQL 19 client tools, so servers up to version 19 can be backed up
-    - kind: added
-      description: A restore into a server older than the client tools skips the statistics, which such a server can't load, and logs it
-    - kind: changed
-      description: A restore checks the connection to the target database before it downloads the backup
+      description: The image runs apk upgrade, so Alpine security fixes are included without waiting for a rebuilt base image
