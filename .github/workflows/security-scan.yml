@@ -1,7 +1,9 @@
 name: security-scan
 
-# New vulnerabilities are found in already published images all the time.
-# A failed run means the image should be rebuilt and released as a new patch version.
+# New vulnerabilities are found in already published images all the time, and PostgreSQL minor
+# releases fix pg_dump without a change here (Trivy doesn't see the client tools copied from the
+# official image). Every week the published image is scanned and compared with a fresh build;
+# when a rebuild fixes something, a patch release PR is opened.
 on:
   schedule:
     - cron: "0 6 * * 1" # every Monday 06:00 UTC
@@ -10,13 +12,55 @@ on:
 permissions:
   contents: read
 
+env:
+  IMAGE: abohatyrenko/postgresql-backup-restore:latest
+
 jobs:
   scan-published-image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Scan abohatyrenko/postgresql-backup-restore:latest
+      - name: Scan ${{ env.IMAGE }}
         uses: ./.github/actions/trivy-scan
         with:
-          image: abohatyrenko/postgresql-backup-restore:latest
+          image: ${{ env.IMAGE }}
+
+  # Needs "Allow GitHub Actions to create and approve pull requests" in the repository settings
+  patch-release:
+    needs: scan-published-image
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # No layer cache, like in ci: the "apk upgrade" layer must be rebuilt
+      - name: Rebuild image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: postgresql-backup-restore:rebuilt
+          pull: true
+
+      - name: Scan rebuilt image
+        id: rescan
+        continue-on-error: true
+        uses: ./.github/actions/trivy-scan
+        with:
+          image: postgresql-backup-restore:rebuilt
+
+      - name: Open a patch release PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISHED_SCAN: ${{ needs.scan-published-image.result }}
+          REBUILT_SCAN: ${{ steps.rescan.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BRANCH: auto/patch-release
+        run: scripts/auto-patch-release.sh
