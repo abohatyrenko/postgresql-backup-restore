@@ -5,8 +5,8 @@ type: application
 
 # The chart and the image share one version: version, appVersion and the image in
 # artifacthub.io/images below must be equal (checked by scripts/check-version.sh).
-version: 3.1.1
-appVersion: "3.1.1"
+version: 3.1.2
+appVersion: "3.1.2"
 
 kubeVersion: ">=1.21.0-0"
 home: https://github.com/abohatyrenko/postgresql-backup-restore
@@ -38,9 +38,7 @@ annotations:
       url: https://hub.docker.com/r/abohatyrenko/postgresql-backup-restore
   artifacthub.io/images: |
     - name: postgresql-backup-restore
-      image: abohatyrenko/postgresql-backup-restore:3.1.1
+      image: abohatyrenko/postgresql-backup-restore:3.1.2
   artifacthub.io/changes: |
     - kind: security
-      description: "Rebuilt with the fixed Alpine packages: busybox 1.37.0-r32 (CVE-2026-140044) and OpenSSL 3.5.10 (CVE-2026-107494, CVE-2026-124709)"
-    - kind: changed
-      description: The image runs apk upgrade, so Alpine security fixes are included without waiting for a rebuilt base image
+      description: "Rebuilt with the latest Alpine packages, fixes CVE-2026-124747, CVE-2026-137717, CVE-2026-38754"
