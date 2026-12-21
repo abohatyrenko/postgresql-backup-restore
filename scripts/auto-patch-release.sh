@@ -80,7 +80,10 @@ Opened by the security-scan workflow: ${RUN_URL}
 - Published image scan: ${PUBLISHED_SCAN}, rebuilt image scan: ${REBUILT_SCAN}
 - pg_dump: published ${published_pg}, rebuilt ${rebuilt_pg}
 
-CI doesn't run on PRs opened with the workflow token: close and reopen this PR to run it.
+CI is started by the same workflow, merge when its checks on this PR are green.
 After merging, push the tag \`v${next}\` on the merge commit to publish.
 EOF
 )"
+
+# GitHub holds back pull_request runs of PRs opened with the workflow token, but lets it dispatch a workflow
+gh workflow run ci.yml --ref "$BRANCH"
