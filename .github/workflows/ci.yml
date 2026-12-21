@@ -21,6 +21,8 @@ on:
       - "LICENSE"
       - ".gitignore"
       - ".github/dependabot.yml"
+  # Started by scripts/auto-patch-release.sh for the patch release PR
+  workflow_dispatch:
 
 permissions:
   contents: read
