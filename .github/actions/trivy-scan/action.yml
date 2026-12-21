@@ -5,6 +5,8 @@ inputs:
   image:
     description: Image to scan, a local one (loaded into Docker) or from a registry
     required: true
+  report:
+    description: Write the vulnerabilities to this file, one per line, instead of failing
 
 runs:
   using: composite
@@ -15,7 +17,16 @@ runs:
       env:
         TRIVY_IMAGE: aquasec/trivy:0.76.1@sha256:790fd66d1697395d8693d1acaa1ea702406a20f109b6fc7bac8db623eca6c06c
         IMAGE: ${{ inputs.image }}
+        REPORT: ${{ inputs.report }}
       run: |
-        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
-          image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --exit-code 1 \
-          "$IMAGE"
+        trivy() {
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
+            image --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed "$@" "$IMAGE"
+        }
+        if [[ -z "$REPORT" ]]; then
+          trivy --exit-code 1
+        else
+          trivy --format json | jq -r '.Results[]?.Vulnerabilities[]?
+            | "\(.VulnerabilityID) \(.PkgName) \(.InstalledVersion) -> \(.FixedVersion)"' | sort -u >"$REPORT"
+          cat "$REPORT"
+        fi

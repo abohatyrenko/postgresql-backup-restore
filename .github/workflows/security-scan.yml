@@ -4,6 +4,7 @@ name: security-scan
 # releases fix pg_dump without a change here (Trivy doesn't see the client tools copied from the
 # official image). Every week the published image is scanned and compared with a fresh build;
 # when a rebuild fixes something, a patch version is released (scripts/auto-patch-release.sh).
+# The run summary lists the vulnerabilities. A failed run needs a person, an open issue says why.
 on:
   schedule:
     - cron: "0 6 * * 1" # every Monday 06:00 UTC
@@ -16,20 +17,9 @@ env:
   IMAGE: abohatyrenko/postgresql-backup-restore:latest
 
 jobs:
-  scan-published-image:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Scan ${{ env.IMAGE }}
-        uses: ./.github/actions/trivy-scan
-        with:
-          image: ${{ env.IMAGE }}
-
   # Pushes a commit and a tag to main, so never from another branch
   patch-release:
-    needs: scan-published-image
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -38,6 +28,12 @@ jobs:
       checks: read # gh run watch
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Scan ${{ env.IMAGE }}
+        uses: ./.github/actions/trivy-scan
+        with:
+          image: ${{ env.IMAGE }}
+          report: ${{ runner.temp }}/published.txt
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -51,16 +47,15 @@ jobs:
           pull: true
 
       - name: Scan rebuilt image
-        id: rescan
-        continue-on-error: true
         uses: ./.github/actions/trivy-scan
         with:
           image: postgresql-backup-restore:rebuilt
+          report: ${{ runner.temp }}/rebuilt.txt
 
       - name: Release a patch version
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PUBLISHED_SCAN: ${{ needs.scan-published-image.result }}
-          REBUILT_SCAN: ${{ steps.rescan.outcome }}
+          PUBLISHED_REPORT: ${{ runner.temp }}/published.txt
+          REBUILT_REPORT: ${{ runner.temp }}/rebuilt.txt
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: scripts/auto-patch-release.sh
