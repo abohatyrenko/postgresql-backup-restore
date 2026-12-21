@@ -13,6 +13,8 @@
 #    from artifacthub.io/changes (scripts/release-notes.sh). An existing release is left as it is; to reword it:
 #    gh release edit vX.Y.Z --notes-file notes.md
 #
+# Rebuilds that only bring security fixes or a newer pg_dump are released by scripts/auto-patch-release.sh.
+#
 # Release candidates (vX.Y.Z-rc.N) are published without the latest and X.Y tags; pre-release chart versions
 # are only installed with --devel or an explicit --version.
 

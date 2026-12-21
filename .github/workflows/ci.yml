@@ -21,7 +21,7 @@ on:
       - "LICENSE"
       - ".gitignore"
       - ".github/dependabot.yml"
-  # Started by scripts/auto-patch-release.sh for the patch release PR
+  # Started by scripts/auto-patch-release.sh on the tag of a patch release
   workflow_dispatch:
 
 permissions:
@@ -45,7 +45,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: shellcheck
-        run: shellcheck pg_backup_restore.sh test/e2e.sh scripts/check-version.sh scripts/auto-patch-release.sh scripts/release.sh scripts/release-notes.sh
+        run: shellcheck pg_backup_restore.sh test/e2e.sh test/auto-patch-release.sh scripts/check-version.sh scripts/auto-patch-release.sh scripts/release.sh scripts/release-notes.sh
+
+      - name: Automatic patch release logic
+        run: test/auto-patch-release.sh
 
       # Chart and image share one version. A release tag that doesn't match fails here,
       # before anything is published.
